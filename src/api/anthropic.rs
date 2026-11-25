@@ -90,6 +90,7 @@ pub fn parse_request(
         echo: false,
         return_tokens: false,
         has_tools: tools.is_some(),
+        logprobs: None,
     })
 }
 
@@ -349,6 +350,7 @@ pub fn handle_sync(
                 content.push_str(&safe);
                 calls.extend(found);
             }
+            Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
         }
     }
@@ -516,6 +518,7 @@ pub fn handle_stream(
 
                 all_calls.extend(calls);
             }
+            Event::Logprobs(_) => {}
             Event::Done(d) => {
                 // Flush
                 let (r, c) = split.push("", true);

@@ -4,9 +4,9 @@
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, RowOut};
 use crate::hip::BMAX;
-use crate::sampler::{Rng, SampleParams, sample};
+use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
 use crate::tokenizer::Tokenizer;
 
 pub struct Job {
@@ -14,11 +14,16 @@ pub struct Job {
     pub max_tokens: usize,
     pub sampling: SampleParams,
     pub stop: Vec<String>,
+    /// Report every generated token's log-probability with this many alternatives.
+    pub logprobs: Option<usize>,
     pub tx: Sender<Event>,
 }
 
 pub enum Event {
     Text(String),
+    /// Tokens behind text that is being sent, in generation order. Sent only when the job asked
+    /// for log-probabilities, always before the `Text` that carries those tokens' first bytes.
+    Logprobs(Vec<TokenLogprob>),
     Done(Done),
 }
 
@@ -46,6 +51,9 @@ struct Active {
     pending: Vec<u8>,
     text: String,
     sent: usize,
+    /// Log-probabilities not yet sent, each with the offset in `text` where its token starts:
+    /// a token is reported once its text starts going out, so a stop string can still drop it.
+    held_logprobs: Vec<(usize, TokenLogprob)>,
     t0: Instant,
     t_first: Option<Instant>,
     drafted: usize,
@@ -177,6 +185,7 @@ impl Driver {
             pending: Vec::new(),
             text: String::new(),
             sent: 0,
+            held_logprobs: Vec::new(),
             t0: Instant::now(),
             t_first: None,
             drafted: 0,
@@ -237,13 +246,9 @@ impl Driver {
         if a.fed == a.job.prompt.len() {
             // The engine scores every row of a small batch but only the last row of a large one.
             let row = out.len() - 1;
-            let tok = if a.job.sampling.greedy() {
-                out[row].token
-            } else {
-                sample(&self.eng.logits(row), &a.job.sampling, &mut a.rng)
-            };
+            let (tok, logprob) = choose(&self.eng, &out[row], row, &a.job, &mut a.rng);
             a.t_first = Some(Instant::now());
-            self.emit(i, &[tok], 0);
+            self.emit(i, &[tok], logprob.into_iter().collect(), 0);
         }
     }
 
@@ -286,19 +291,17 @@ impl Driver {
             // Row j's target token is the model's own choice given the accepted prefix; a draft
             // survives only if it equals that choice, so the output never depends on the drafter.
             let mut toks = Vec::new();
+            let mut logprobs = Vec::new();
             for j in 0..r.len() {
-                let t = if a.job.sampling.greedy() {
-                    out[row0 + j].token
-                } else {
-                    sample(&self.eng.logits(row0 + j), &a.job.sampling, &mut a.rng)
-                };
+                let (t, logprob) = choose(&self.eng, &out[row0 + j], row0 + j, &a.job, &mut a.rng);
                 toks.push(t);
+                logprobs.extend(logprob);
                 if j >= d.len() || d[j] != t {
                     break;
                 }
             }
             a.drafted += d.len();
-            let n = self.emit(i, &toks, r.len());
+            let n = self.emit(i, &toks, logprobs, r.len());
             if let Some(a) = self.slots[i].active.as_mut() {
                 a.accepted += n - 1;
             }
@@ -308,20 +311,32 @@ impl Driver {
 
     /// Take `toks` (targets of consecutive rows of the last step) as output for slot `i`: accept
     /// their rows, stream the text, finish on a stop condition. `step_rows` is 0 after a commit
-    /// step. Returns how many tokens were consumed.
-    fn emit(&mut self, i: usize, toks: &[u32], step_rows: usize) -> usize {
+    /// step. `logprobs` is empty or parallel to `toks`. Returns how many tokens were consumed.
+    fn emit(
+        &mut self,
+        i: usize,
+        toks: &[u32],
+        logprobs: Vec<TokenLogprob>,
+        step_rows: usize,
+    ) -> usize {
         let slot = &mut self.slots[i];
         let a = slot.active.as_mut().unwrap();
         let prev_last = a.last;
         let mut finish = None;
         let mut used = 0;
+        let mut logprobs = logprobs.into_iter();
         for &t in toks {
             used += 1;
+            let logprob = logprobs.next();
             if self.stop_ids.contains(&t) {
                 finish = Some("stop");
                 break;
             }
             a.n_gen += 1;
+            if let Some(logprob) = logprob {
+                a.held_logprobs
+                    .push((a.text.len() + a.pending.len(), logprob));
+            }
             if self.tok.token_types.get(t as usize).copied() != Some(3) {
                 a.pending.extend_from_slice(self.tok.decode_id(t));
             }
@@ -359,6 +374,9 @@ impl Driver {
         {
             a.text.truncate(a.sent + pos);
             a.pending.clear();
+            // Tokens that begin inside the stop string were never part of the output.
+            let kept = a.text.len();
+            a.held_logprobs.retain(|&(start, _)| start < kept);
             finish = Some("stop");
         }
         let mut upto = if finish.is_some() {
@@ -369,8 +387,13 @@ impl Driver {
         while !a.text.is_char_boundary(upto) {
             upto -= 1;
         }
+        let due = a.held_logprobs.partition_point(|&(start, _)| start < upto);
+        if due > 0 {
+            let due = a.held_logprobs.drain(..due).map(|(_, l)| l).collect();
+            ok = a.job.tx.send(Event::Logprobs(due)).is_ok();
+        }
         if upto > a.sent {
-            ok = a
+            ok &= a
                 .job
                 .tx
                 .send(Event::Text(a.text[a.sent..upto].to_string()))
@@ -390,6 +413,10 @@ impl Driver {
         };
         if reason != "abort" {
             a.text.push_str(&String::from_utf8_lossy(&a.pending));
+            if !a.held_logprobs.is_empty() {
+                let rest = a.held_logprobs.drain(..).map(|(_, l)| l).collect();
+                let _ = a.job.tx.send(Event::Logprobs(rest));
+            }
             if a.sent < a.text.len() {
                 let _ = a.job.tx.send(Event::Text(a.text[a.sent..].to_owned()));
             }
@@ -429,4 +456,29 @@ impl Driver {
         }
         self.free()
     }
+}
+
+/// The token for one scored row: the card's argmax under greedy sampling, a host draw otherwise.
+/// The row's logits come to the host only when sampling or log-probabilities need them.
+fn choose(
+    eng: &Engine,
+    out: &RowOut,
+    row: usize,
+    job: &Job,
+    rng: &mut Rng,
+) -> (u32, Option<TokenLogprob>) {
+    let greedy = job.sampling.greedy();
+    if greedy && job.logprobs.is_none() {
+        return (out.token, None);
+    }
+    let logits = eng.logits(row);
+    let token = if greedy {
+        out.token
+    } else {
+        sample(&logits, &job.sampling, rng)
+    };
+    let logprob = job
+        .logprobs
+        .map(|top_n| token_logprob(&logits, token, top_n));
+    (token, logprob)
 }

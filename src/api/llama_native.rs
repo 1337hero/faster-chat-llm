@@ -13,7 +13,7 @@ use crate::sampler::SampleParams;
 use crate::sched::{Done, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, openai_error};
+use super::internal::{GenRequest, Thinking, logprob_json, openai_error, parse_top_logprobs};
 
 /// Parse a /completion request.
 pub fn parse_completion_request(
@@ -92,6 +92,8 @@ pub fn parse_completion_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // cache_prompt is accepted but we always cache
+    // n_probs 0 is llama-server's "off".
+    let logprobs = parse_top_logprobs(req, "n_probs")?.filter(|&n| n > 0);
 
     Ok(GenRequest {
         prompt_text,
@@ -105,6 +107,7 @@ pub fn parse_completion_request(
         echo: false,
         return_tokens,
         has_tools: false,
+        logprobs,
     })
 }
 
@@ -124,15 +127,18 @@ fn timings(d: &Done) -> Value {
     })
 }
 
-/// Handle non-streaming completion (llama-native format).
+/// Handle non-streaming completion (llama-native format). `n_probs` is whether the request
+/// asked for `completion_probabilities`.
 pub fn handle_completion_sync(
     rx: Receiver<Event>,
     model: &str,
     return_tokens: bool,
+    n_probs: bool,
     tok: &Tokenizer,
 ) -> Value {
     let mut content = String::new();
     let mut tokens: Vec<u32> = Vec::new();
+    let mut scored: Vec<Value> = Vec::new();
     let mut done_info = None;
 
     for ev in rx {
@@ -142,6 +148,7 @@ pub fn handle_completion_sync(
                 // TODO: return_tokens requires per-token ids from the driver
                 // For now, we re-encode the text (not perfectly accurate for streaming)
             }
+            Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
             Event::Done(d) => done_info = Some(d),
         }
     }
@@ -161,7 +168,7 @@ pub fn handle_completion_sync(
         _ => "none",
     };
 
-    json!({
+    let mut resp = json!({
         "content": content,
         "tokens": if return_tokens { Value::Array(tokens.iter().map(|&t| json!(t)).collect()) } else { Value::Array(vec![]) },
         "model": model,
@@ -171,7 +178,11 @@ pub fn handle_completion_sync(
         "tokens_evaluated": d.prompt_tokens,
         "tokens_cached": d.cached_tokens,
         "timings": timings(&d),
-    })
+    });
+    if n_probs {
+        resp["completion_probabilities"] = Value::Array(scored);
+    }
+    resp
 }
 
 /// Handle streaming completion (llama-native format).
@@ -180,7 +191,8 @@ pub fn handle_completion_stream(
     rx: Receiver<Event>,
     model: &str,
     return_tokens: bool,
-    _tok: &Tokenizer,
+    n_probs: bool,
+    tok: &Tokenizer,
 ) -> std::io::Result<()> {
     write!(
         conn,
@@ -192,13 +204,20 @@ pub fn handle_completion_stream(
         conn.flush()
     };
 
+    // Tokens scored but not yet attached to a chunk.
+    let mut scored: Vec<Value> = Vec::new();
+
     for ev in rx {
         match ev {
+            Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
             Event::Text(t) => {
                 let mut chunk = json!({
                     "content": t,
                     "stop": false
                 });
+                if n_probs {
+                    chunk["completion_probabilities"] = Value::Array(std::mem::take(&mut scored));
+                }
                 // TODO: return_tokens needs per-token from driver
                 if return_tokens {
                     chunk["tokens"] = Value::Array(vec![]);
@@ -211,19 +230,20 @@ pub fn handle_completion_stream(
                     "length" => "limit",
                     _ => "none",
                 };
-                send(
-                    &mut conn,
-                    &json!({
-                        "content": "",
-                        "stop": true,
-                        "stop_type": stop_type,
-                        "model": model,
-                        "tokens_predicted": d.completion_tokens,
-                        "tokens_evaluated": d.prompt_tokens,
-                        "tokens_cached": d.cached_tokens,
-                        "timings": timings(&d),
-                    }),
-                )?;
+                let mut last = json!({
+                    "content": "",
+                    "stop": true,
+                    "stop_type": stop_type,
+                    "model": model,
+                    "tokens_predicted": d.completion_tokens,
+                    "tokens_evaluated": d.prompt_tokens,
+                    "tokens_cached": d.cached_tokens,
+                    "timings": timings(&d),
+                });
+                if n_probs {
+                    last["completion_probabilities"] = Value::Array(std::mem::take(&mut scored));
+                }
+                send(&mut conn, &last)?;
             }
         }
     }

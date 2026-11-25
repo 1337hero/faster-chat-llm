@@ -1,6 +1,6 @@
 //! Internal request type that all API adapters translate to.
 
-use crate::sampler::SampleParams;
+use crate::sampler::{SampleParams, TokenLogprob};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 
@@ -51,6 +51,8 @@ pub struct GenRequest {
     pub return_tokens: bool,
     /// Tools provided in the request (for detecting tool_calls finish reason).
     pub has_tools: bool,
+    /// Report each generated token's log-probability with this many alternatives.
+    pub logprobs: Option<usize>,
 }
 
 impl Default for GenRequest {
@@ -73,6 +75,7 @@ impl Default for GenRequest {
             echo: false,
             return_tokens: false,
             has_tools: false,
+            logprobs: None,
         }
     }
 }
@@ -138,4 +141,46 @@ pub fn anthropic_error(error_type: &str, message: &str) -> Value {
             "message": message
         }
     })
+}
+
+/// Most alternatives a request may ask for per token (OpenAI's limit).
+pub const MAX_TOP_LOGPROBS: u64 = 20;
+
+/// Read an optional count of per-token alternatives, rejecting anything but 0 to 20.
+pub fn parse_top_logprobs(req: &Value, key: &str) -> Result<Option<usize>, String> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|&n| n <= MAX_TOP_LOGPROBS)
+            .map(|n| Some(n as usize))
+            .ok_or_else(|| format!("{key} must be an integer from 0 to {MAX_TOP_LOGPROBS}")),
+    }
+}
+
+/// OpenAI reports -9999.0 for a probability too small to represent; JSON has no infinity.
+pub fn finite_logprob(logprob: f32) -> f32 {
+    logprob.max(-9999.0)
+}
+
+fn token_json(tok: &Tokenizer, id: u32, logprob: f32) -> Value {
+    let bytes = tok.decode_id(id);
+    serde_json::json!({
+        "id": id,
+        "token": String::from_utf8_lossy(bytes),
+        "bytes": bytes,
+        "logprob": finite_logprob(logprob),
+    })
+}
+
+/// One generated token as OpenAI chat (`logprobs.content[]`) and llama-server
+/// (`completion_probabilities[]`) both spell it.
+pub fn logprob_json(lp: &TokenLogprob, tok: &Tokenizer) -> Value {
+    let mut v = token_json(tok, lp.token, lp.logprob);
+    v["top_logprobs"] = lp
+        .top
+        .iter()
+        .map(|&(id, logprob)| token_json(tok, id, logprob))
+        .collect();
+    v
 }

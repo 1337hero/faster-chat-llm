@@ -14,7 +14,8 @@ use crate::sched::{Done, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-    GenRequest, Thinking, extract_sampling, extract_stop, merge_kwargs, openai_error,
+    GenRequest, Thinking, extract_sampling, extract_stop, logprob_json, merge_kwargs, openai_error,
+    parse_top_logprobs,
 };
 use super::toolcall::{ToolCallParser, tool_calls_to_openai};
 
@@ -118,6 +119,18 @@ pub fn parse_request(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let logprobs = match (
+        req.get("logprobs"),
+        parse_top_logprobs(req, "top_logprobs")?,
+    ) {
+        (Some(Value::Bool(true)), top) => Some(top.unwrap_or(0)),
+        (None | Some(Value::Null | Value::Bool(false)), None) => None,
+        (None | Some(Value::Null | Value::Bool(false)), Some(_)) => {
+            return Err("top_logprobs requires logprobs to be true".into());
+        }
+        (Some(_), _) => return Err("logprobs must be a boolean".into()),
+    };
+
     Ok(GenRequest {
         prompt_text,
         prompt_ids: None,
@@ -134,6 +147,7 @@ pub fn parse_request(
         echo: false,
         return_tokens: false,
         has_tools: tools.is_some(),
+        logprobs,
     })
 }
 
@@ -170,12 +184,14 @@ fn timings(d: &Done) -> Value {
     })
 }
 
-/// Handle non-streaming chat completion.
+/// Handle non-streaming chat completion. `logprobs` holds the tokenizer when the request asked
+/// for log-probabilities; they cover every generated token, reasoning and tool calls included.
 pub fn handle_sync(
     rx: Receiver<Event>,
     model: &str,
     thinking_enabled: bool,
     has_tools: bool,
+    logprobs: Option<&Tokenizer>,
 ) -> Value {
     let (id, created) = gen_ids();
     let mut split = ThinkSplit::new(thinking_enabled);
@@ -183,6 +199,7 @@ pub fn handle_sync(
 
     let (mut reasoning, mut content) = (String::new(), String::new());
     let mut calls = Vec::new();
+    let mut scored: Vec<Value> = Vec::new();
     let mut done_info = None;
 
     for ev in rx {
@@ -193,6 +210,11 @@ pub fn handle_sync(
                 let (safe_text, found) = tool_parser.push(&c, false);
                 content.push_str(&safe_text);
                 calls.extend(found);
+            }
+            Event::Logprobs(l) => {
+                if let Some(tok) = logprobs {
+                    scored.extend(l.iter().map(|lp| logprob_json(lp, tok)));
+                }
             }
             Event::Done(d) => done_info = Some(d),
         }
@@ -243,6 +265,11 @@ pub fn handle_sync(
         "choices": [{
             "index": 0,
             "message": msg,
+            "logprobs": if logprobs.is_some() {
+                json!({"content": scored, "refusal": null})
+            } else {
+                Value::Null
+            },
             "finish_reason": finish_reason
         }],
         "usage": usage(&d),
@@ -250,7 +277,8 @@ pub fn handle_sync(
     })
 }
 
-/// Handle streaming chat completion.
+/// Handle streaming chat completion. With `logprobs` (see `handle_sync`), each chunk carries the
+/// tokens scored since the previous chunk; the finishing chunk carries any that remain.
 pub fn handle_stream(
     mut conn: TcpStream,
     rx: Receiver<Event>,
@@ -258,6 +286,7 @@ pub fn handle_stream(
     thinking_enabled: bool,
     has_tools: bool,
     include_usage: bool,
+    logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
     let (id, created) = gen_ids();
 
@@ -266,13 +295,21 @@ pub fn handle_stream(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
     )?;
 
-    let chunk = |delta: Value, finish: Value| -> Value {
+    let chunk = |delta: Value, finish: Value, scored: &mut Vec<Value>| -> Value {
+        let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+        if logprobs.is_some() {
+            choice["logprobs"] = if scored.is_empty() {
+                Value::Null
+            } else {
+                json!({"content": std::mem::take(scored), "refusal": null})
+            };
+        }
         json!({
             "id": id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]
+            "choices": [choice]
         })
     };
 
@@ -281,10 +318,17 @@ pub fn handle_stream(
         conn.flush()
     };
 
+    // Tokens scored but not yet attached to a chunk.
+    let mut scored: Vec<Value> = Vec::new();
+
     // Initial chunk with role
     send(
         &mut conn,
-        &chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+        &chunk(
+            json!({"role": "assistant", "content": ""}),
+            Value::Null,
+            &mut scored,
+        ),
     )?;
 
     let mut split = ThinkSplit::new(thinking_enabled);
@@ -298,7 +342,7 @@ pub fn handle_stream(
                 if !r.is_empty() {
                     send(
                         &mut conn,
-                        &chunk(json!({"reasoning_content": r}), Value::Null),
+                        &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored),
                     )?;
                 }
                 // Parse tool calls; only emit safe text
@@ -306,10 +350,15 @@ pub fn handle_stream(
                 if !safe_text.is_empty() {
                     send(
                         &mut conn,
-                        &chunk(json!({"content": safe_text}), Value::Null),
+                        &chunk(json!({"content": safe_text}), Value::Null, &mut scored),
                     )?;
                 }
                 all_calls.extend(calls);
+            }
+            Event::Logprobs(l) => {
+                if let Some(tok) = logprobs {
+                    scored.extend(l.iter().map(|lp| logprob_json(lp, tok)));
+                }
             }
             Event::Done(d) => {
                 // Flush remaining
@@ -317,14 +366,14 @@ pub fn handle_stream(
                 if !r.is_empty() {
                     send(
                         &mut conn,
-                        &chunk(json!({"reasoning_content": r}), Value::Null),
+                        &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored),
                     )?;
                 }
                 let (safe_text, calls) = tool_parser.push(&c, true);
                 if !safe_text.is_empty() {
                     send(
                         &mut conn,
-                        &chunk(json!({"content": safe_text}), Value::Null),
+                        &chunk(json!({"content": safe_text}), Value::Null, &mut scored),
                     )?;
                 }
                 all_calls.extend(calls);
@@ -337,7 +386,10 @@ pub fn handle_stream(
                             call["index"] = json!(index);
                         }
                     }
-                    send(&mut conn, &chunk(json!({"tool_calls": tc}), Value::Null))?;
+                    send(
+                        &mut conn,
+                        &chunk(json!({"tool_calls": tc}), Value::Null, &mut scored),
+                    )?;
                 }
 
                 // Finish reason
@@ -347,7 +399,7 @@ pub fn handle_stream(
                     d.finish_reason
                 };
 
-                let mut fin = chunk(json!({}), json!(finish_reason));
+                let mut fin = chunk(json!({}), json!(finish_reason), &mut scored);
                 fin["timings"] = timings(&d);
                 send(&mut conn, &fin)?;
 

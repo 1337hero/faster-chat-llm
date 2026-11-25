@@ -89,3 +89,37 @@ pub fn sample(logits: &[f32], p: &SampleParams, rng: &mut Rng) -> u32 {
     }
     cand[cand.len() - 1].0
 }
+
+/// A generated token's log-probability under the model's own distribution (temperature 1,
+/// nothing truncated), with the most likely alternatives in descending order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Score `token` against the full-vocabulary `logits` it was chosen from and list the `top_n`
+/// most likely tokens. Equal logits keep vocabulary order.
+pub fn token_logprob(logits: &[f32], token: u32, top_n: usize) -> TokenLogprob {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&v| (v as f64 - max).exp()).sum();
+    let log_z = max + sum.ln();
+    let logprob = |v: f32| (v as f64 - log_z) as f32;
+
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_n + 1);
+    if top_n > 0 {
+        for (i, &v) in logits.iter().enumerate() {
+            if top.len() < top_n || top.last().is_some_and(|&(_, least)| v > least) {
+                let at = top.partition_point(|&(_, t)| t >= v);
+                top.insert(at, (i as u32, v));
+                top.truncate(top_n);
+            }
+        }
+    }
+    TokenLogprob {
+        token,
+        logprob: logprob(logits[token as usize]),
+        top: top.into_iter().map(|(i, v)| (i, logprob(v))).collect(),
+    }
+}

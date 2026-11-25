@@ -80,6 +80,7 @@ pub fn parse_request(
         echo: false,
         return_tokens: false,
         has_tools: tools.is_some(),
+        logprobs: None,
     })
 }
 
@@ -282,6 +283,7 @@ pub fn handle_sync(
                 content.push_str(&safe);
                 calls.extend(found);
             }
+            Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
         }
     }
@@ -388,6 +390,7 @@ pub fn handle_stream(
                 calls.extend(found);
                 text_delta!(safe);
             }
+            Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
         }
     }

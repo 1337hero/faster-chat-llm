@@ -267,6 +267,7 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             max_tokens: gen_req.max_tokens,
             sampling: gen_req.sampling.clone(),
             stop: gen_req.stop.clone(),
+            logprobs: gen_req.logprobs,
             tx,
         })
         .is_err()
@@ -286,6 +287,7 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             gen_req.thinking.is_enabled(),
             gen_req.has_tools,
             gen_req.stream_include_usage,
+            gen_req.logprobs.map(|_| &sh.tok),
         )
     } else {
         let resp = api::openai_chat::handle_sync(
@@ -293,6 +295,7 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             &sh.model,
             gen_req.thinking.is_enabled(),
             gen_req.has_tools,
+            gen_req.logprobs.map(|_| &sh.tok),
         );
         respond_cors(&mut conn, "200 OK", &resp)
     }
@@ -346,6 +349,7 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
             max_tokens: gen_req.max_tokens,
             sampling: gen_req.sampling.clone(),
             stop: gen_req.stop.clone(),
+            logprobs: gen_req.logprobs,
             tx,
         })
         .is_err()
@@ -357,10 +361,11 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
         );
     }
 
+    let logprobs = gen_req.logprobs.map(|_| &sh.tok);
     if gen_req.stream {
-        api::openai_completions::handle_stream(conn, rx, &sh.model, &echo_prefix)
+        api::openai_completions::handle_stream(conn, rx, &sh.model, &echo_prefix, logprobs)
     } else {
-        let resp = api::openai_completions::handle_sync(rx, &sh.model, &echo_prefix);
+        let resp = api::openai_completions::handle_sync(rx, &sh.model, &echo_prefix, logprobs);
         respond_cors(&mut conn, "200 OK", &resp)
     }
 }
@@ -411,6 +416,7 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
             max_tokens: gen_req.max_tokens,
             sampling: gen_req.sampling.clone(),
             stop: gen_req.stop.clone(),
+            logprobs: gen_req.logprobs,
             tx,
         })
         .is_err()
@@ -487,6 +493,7 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
             max_tokens: gen_req.max_tokens,
             sampling: gen_req.sampling.clone(),
             stop: gen_req.stop.clone(),
+            logprobs: gen_req.logprobs,
             tx,
         })
         .is_err()
@@ -575,6 +582,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             max_tokens: gen_req.max_tokens,
             sampling: gen_req.sampling.clone(),
             stop: gen_req.stop.clone(),
+            logprobs: gen_req.logprobs,
             tx,
         })
         .is_err()
@@ -592,6 +600,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             rx,
             &sh.model,
             gen_req.return_tokens,
+            gen_req.logprobs.is_some(),
             &sh.tok,
         )
     } else {
@@ -599,6 +608,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             rx,
             &sh.model,
             gen_req.return_tokens,
+            gen_req.logprobs.is_some(),
             &sh.tok,
         );
         respond_cors(&mut conn, "200 OK", &resp)

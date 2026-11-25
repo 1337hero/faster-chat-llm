@@ -93,7 +93,10 @@ Known gaps:
 - A stream's decode slows while the other slot prefills a long prompt (35 to 61 tok/s measured
   beside a 131K-token prefill).
 - One model, one quantisation (Q8_0 + F32), one GPU family. No vision. Sampling other than
-  greedy runs on the host. `logprobs` are not implemented.
+  greedy runs on the host.
+- `logprobs` cover OpenAI chat (`logprobs`, `top_logprobs`), legacy completions (`logprobs`) and
+  llama-server's `/completion` (`n_probs`), not Responses. They score every generated token,
+  reasoning and tool-call text included, and cost one full-vocabulary download per token.
 - Goal 1 is not reachable at Q8_0 (see the arithmetic under it).
 
 ## Build
